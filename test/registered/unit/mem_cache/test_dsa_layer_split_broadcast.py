@@ -5,7 +5,8 @@ Spawns ``world`` processes forming a single attention-CP group, builds a tiny
 every owned layer, then verifies that reading ANY layer (owned or not) returns
 the *owning* rank's bytes -- i.e. the owner-broadcast in
 ``_get_broadcastable_kv_buffer`` / ``prefetch_kv_buffer`` surfaces correct
-contents. Also exercises the DSA indexer broadcast and the async prefetch path.
+contents. Also exercises the DSA indexer broadcast, the async prefetch path,
+and the two-slot prefetch ring used by ``--mla-kv-prefetch-ring-size 2``.
 
 Registered as a base-c 4-gpu-b200 unit test; uses up to 4 GPUs and skips when
 fewer than 2 are visible. Run directly on 2+ GPUs:
@@ -81,6 +82,7 @@ def _run(rank: int, world: int, port: int):
             kv_cache_dim=KV_LORA_RANK + QK_ROPE,
             layer_shard_rank=cp_rank,
             layer_shard_size=cp_size,
+            mla_kv_prefetch_ring_size=2,
         )
 
         # Owner writes a layer-distinct constant into each owned kv_buffer layer.
@@ -129,7 +131,7 @@ def _run(rank: int, world: int, port: int):
 
         # Async prefetch path: prefetch layer, then read must return owner value.
         for layer_id in range(LAYER_NUM):
-            pool.remote_kv_layer_id = None  # force a fresh broadcast
+            pool._invalidate_remote_kv_slot(layer_id)
             pool.prefetch_kv_buffer(layer_id)
             buf = pool._get_broadcastable_kv_buffer(layer_id)
             got = buf.float().mean().item()
@@ -137,6 +139,29 @@ def _run(rank: int, world: int, port: int):
                 print(f"[rank {rank}] prefetch layer {layer_id}: got {got}")
                 ok = False
         assert ok, f"rank {rank} prefetch path returned incorrect contents"
+
+        # Ring double-buffer: prefetch L+1 before reading L. The next layer's
+        # broadcast must land in the other slot, not clobber the layer still
+        # being read.
+        for layer_id in range(LAYER_NUM):
+            pool._invalidate_remote_kv_slot(layer_id)
+        assert pool.remote_kv_ring_size == 2
+        if LAYER_NUM >= 2:
+            pool.prefetch_kv_buffer(0)
+            for layer_id in range(LAYER_NUM - 1):
+                pool.prefetch_kv_buffer(layer_id + 1)
+                buf = pool._get_broadcastable_kv_buffer(layer_id)
+                got = buf.float().mean().item()
+                if abs(got - float(layer_id + 1)) > 1e-3:
+                    print(f"[rank {rank}] ring read layer {layer_id}: got {got}")
+                    ok = False
+            last = LAYER_NUM - 1
+            buf = pool._get_broadcastable_kv_buffer(last)
+            got = buf.float().mean().item()
+            if abs(got - float(last + 1)) > 1e-3:
+                print(f"[rank {rank}] ring read layer {last}: got {got}")
+                ok = False
+        assert ok, f"rank {rank} ring prefetch returned incorrect contents"
 
         print(f"[rank {rank}] OK: all {LAYER_NUM} layers read correct owner contents")
         torch.distributed.barrier()
