@@ -132,6 +132,17 @@ def handle_context_parallelism(server_args: Any):
             "--cp-strategy must be set when --enable-prefill-cp is enabled."
         )
 
+    if not 1 <= cfg.mla_kv_prefetch_ring_size <= 8:
+        raise ValueError(
+            "--mla-kv-prefetch-ring-size must be in [1, 8], got "
+            f"{cfg.mla_kv_prefetch_ring_size}."
+        )
+    if cfg.mla_kv_prefetch_ring_size > 1 and not cfg.enable_dsa_cache_layer_split:
+        raise ValueError(
+            "--mla-kv-prefetch-ring-size > 1 requires "
+            "--enable-dsa-cache-layer-split."
+        )
+
     view = resolved_view(server_args)
     if view.attn_cp_size > 1:
         # The tp_size is the world size, not the real tensor parallel size
