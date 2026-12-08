@@ -29,20 +29,20 @@ class TestDSALayerShardUtils(CustomTestCase):
         # After an async prefetch, finalizing must promote pending -> remote so a
         # subsequent read of the same layer reuses the broadcast result.
         pool = SimpleNamespace(
-            pending_remote_kv_broadcast=True,
-            pending_remote_kv_layer_id=7,
-            remote_kv_layer_id=None,
+            pending_remote_kv_broadcasts=[True],
+            pending_remote_kv_layer_ids=[7],
+            remote_kv_layer_ids=[None],
+            kv_slot_ready=[object()],
             device_module=SimpleNamespace(
-                current_stream=lambda: SimpleNamespace(wait_stream=lambda _stream: None)
+                current_stream=lambda: SimpleNamespace(wait_event=lambda _event: None)
             ),
-            kv_broadcast_stream=object(),
         )
         LayerSplitDSATokenToKVPool._finalize_pending_kv_broadcast(
-            pool, set_remote_layer_id=True
+            pool, slot=0, set_remote_layer_id=True
         )
-        self.assertFalse(pool.pending_remote_kv_broadcast)
-        self.assertEqual(pool.remote_kv_layer_id, 7)
-        self.assertIsNone(pool.pending_remote_kv_layer_id)
+        self.assertFalse(pool.pending_remote_kv_broadcasts[0])
+        self.assertEqual(pool.remote_kv_layer_ids[0], 7)
+        self.assertIsNone(pool.pending_remote_kv_layer_ids[0])
 
     def test_get_broadcastable_kv_buffer_returns_owner_contents(self):
         # A non-owner read must return the *owner's* KV bytes, copied into the
@@ -60,11 +60,14 @@ class TestDSALayerShardUtils(CustomTestCase):
             layer_num=layer_num,
             layer_shard_size=shard_size,
             start_layer=0,
-            remote_kv_layer_id=None,
-            pending_remote_kv_broadcast=False,
-            pending_remote_kv_layer_id=None,
-            remote_kv_buffer=remote,
+            buffer_size=1,
+            remote_kv_layer_ids=[None],
+            pending_remote_kv_broadcasts=[False],
+            pending_remote_kv_layer_ids=[None],
+            remote_kv_buffers=[remote],
+            last_attn_layer_id=None,
         )
+        pool._layer_slot = lambda layer_id: 0
         pool._local_layer_idx = lambda layer_id: layer_id - pool.start_layer
         pool._is_layer_owned = lambda layer_id: True
         # kv_buffer holds this rank's owned layers; broadcast copies owner->remote.
@@ -81,7 +84,7 @@ class TestDSALayerShardUtils(CustomTestCase):
                 pool, layer_id
             )
             self.assertTrue(torch.equal(buf, owner_kv[layer_id]))
-            self.assertEqual(pool.remote_kv_layer_id, layer_id)
+            self.assertEqual(pool.remote_kv_layer_ids[0], layer_id)
 
 
 if __name__ == "__main__":

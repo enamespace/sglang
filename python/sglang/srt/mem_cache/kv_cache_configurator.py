@@ -2597,6 +2597,8 @@ class KVCacheConfigurator:
             PoolCls = LayerSplitDSATokenToKVPool
             pool_kwargs["layer_shard_rank"] = dsa_cp_layer_shard_rank
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
+            mla_kv_prefetch_overlap = get_parallel().mla_kv_prefetch_overlap
+            pool_kwargs["mla_kv_prefetch_overlap"] = mla_kv_prefetch_overlap
         else:
             PoolCls = dsa_pool_class
         if self.loc_space_scale > 1:
