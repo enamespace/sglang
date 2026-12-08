@@ -2596,6 +2596,14 @@ class TestContextParallelServerArgs(CustomTestCase):
             with self.subTest(option=option), self.assertRaises(SystemExit):
                 self.parser.parse_args(["--model", "dummy", option, *values])
 
+    def test_mla_kv_prefetch_overlap_requires_layer_split(self):
+        args = self.parser.parse_args(["--model", "dummy", "--mla-kv-prefetch-overlap"])
+        self.assertTrue(resolution_result(args, "mla_kv_prefetch_overlap"))
+
+        server_args = self._new_cp_args(mla_kv_prefetch_overlap=True)
+        with self.assertRaisesRegex(ValueError, "--mla-kv-prefetch-overlap requires"):
+            handle_context_parallelism(server_args)
+
     def test_context_parallel_handler_initializes_cp_strategy(self):
         server_args = self._new_cp_args(
             enable_prefill_cp=True,

@@ -5,7 +5,8 @@ Spawns ``world`` processes forming a single attention-CP group, builds a tiny
 every owned layer, then verifies that reading ANY layer (owned or not) returns
 the *owning* rank's bytes -- i.e. the owner-broadcast in
 ``_get_broadcastable_kv_buffer`` / ``prefetch_kv_buffer`` surfaces correct
-contents. Also exercises the DSA indexer broadcast and the async prefetch path.
+contents. Also exercises the DSA indexer broadcast, the async prefetch path,
+and the double-buffered prefetch-overlap path.
 
 Registered as a base-c 4-gpu-b200 unit test; uses up to 4 GPUs and skips when
 fewer than 2 are visible. Run directly on 2+ GPUs:
@@ -22,7 +23,7 @@ import torch.multiprocessing as mp
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, publish_build_topology
 
-register_cuda_ci(est_time=28, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=50, stage="base-c", runner_config="4-gpu-b200")
 
 LAYER_NUM = 4
 PAGE_SIZE = 64
@@ -33,7 +34,7 @@ SIZE = PAGE_SIZE * 3  # a few pages
 PORT = 29711
 
 
-def _run(rank: int, world: int, port: int):
+def _run(rank: int, world: int, port: int, overlap: bool):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     os.environ["RANK"] = str(rank)
@@ -81,6 +82,7 @@ def _run(rank: int, world: int, port: int):
             kv_cache_dim=KV_LORA_RANK + QK_ROPE,
             layer_shard_rank=cp_rank,
             layer_shard_size=cp_size,
+            mla_kv_prefetch_overlap=overlap,
         )
 
         # Owner writes a layer-distinct constant into each owned kv_buffer layer.
@@ -127,10 +129,13 @@ def _run(rank: int, world: int, port: int):
                 ok = False
         assert ok, f"rank {rank} read stale/incorrect index broadcast contents"
 
-        # Async prefetch path: prefetch layer, then read must return owner value.
+        # Async prefetch path: queue the next layer while reading the current
+        # one. Consecutive layers occupy different ring slots, so the next
+        # broadcast can be in flight when the current read completes.
+        pool.prefetch_kv_buffer(0)
         for layer_id in range(LAYER_NUM):
-            pool.remote_kv_layer_id = None  # force a fresh broadcast
-            pool.prefetch_kv_buffer(layer_id)
+            if layer_id + 1 < LAYER_NUM:
+                pool.prefetch_kv_buffer(layer_id + 1)
             buf = pool._get_broadcastable_kv_buffer(layer_id)
             got = buf.float().mean().item()
             if abs(got - float(layer_id + 1)) > 1e-3:
@@ -138,16 +143,34 @@ def _run(rank: int, world: int, port: int):
                 ok = False
         assert ok, f"rank {rank} prefetch path returned incorrect contents"
 
+        # Remote scratch is persistent device memory and must be reported.
+        expected = (
+            sum(buf.nbytes for buf in pool.kv_buffer)
+            + sum(buf.nbytes for buf in pool.index_k_with_scale_buffer)
+            + sum(buf.nbytes for buf in pool.remote_kv_buffers)
+            + pool.index_key_cache.remote_buffer.nbytes
+        )
+        assert pool.get_kv_size_bytes() == expected, (
+            f"rank {rank} KV size accounting: expected {expected}, "
+            f"got {pool.get_kv_size_bytes()}"
+        )
+
         print(f"[rank {rank}] OK: all {LAYER_NUM} layers read correct owner contents")
         torch.distributed.barrier()
 
 
 class TestLayerSplitDSABroadcast(CustomTestCase):
-    def test_owner_broadcast(self):
+    def _spawn(self, port: int, overlap: bool):
         world = min(4, torch.cuda.device_count())
         if world < 2:
             self.skipTest("LayerSplitDSATokenToKVPool broadcast test needs >= 2 GPUs")
-        mp.spawn(_run, args=(world, PORT), nprocs=world, join=True)
+        mp.spawn(_run, args=(world, port, overlap), nprocs=world, join=True)
+
+    def test_owner_broadcast(self):
+        self._spawn(PORT, overlap=False)
+
+    def test_owner_broadcast_with_prefetch_overlap(self):
+        self._spawn(PORT + 1, overlap=True)
 
 
 if __name__ == "__main__":

@@ -79,6 +79,16 @@ def handle_context_parallelism(server_args: Any):
     run_hook(validate_prefill_cp_platform, server_args)
 
     cfg = resolving_view(server_args)
+    if cfg.mla_kv_prefetch_overlap:
+        if not cfg.enable_dsa_cache_layer_split:
+            raise ValueError(
+                "--mla-kv-prefetch-overlap requires --enable-dsa-cache-layer-split."
+            )
+        if get_platform().is_npu:
+            raise ValueError(
+                "--mla-kv-prefetch-overlap is not supported on NPU; the NPU "
+                "layer-split pool has its own prefetch path."
+            )
     if parse_connector_type(cfg.model_path) != ConnectorType.INSTANCE:
         model_config = model_config_of(server_args)
         hf_config = model_config.hf_config

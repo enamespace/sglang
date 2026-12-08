@@ -155,6 +155,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         *args,
         layer_shard_rank: int,
         layer_shard_size: int,
+        mla_kv_prefetch_overlap: bool = False,
         **kwargs,
     ):
         assert layer_shard_rank is not None and layer_shard_size > 1, (
@@ -164,6 +165,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.layer_shard_size = layer_shard_size
         self.layer_shard_enabled = True
         self.layer_broadcast_comm = None
+        self.mla_kv_prefetch_overlap = mla_kv_prefetch_overlap
         super().__init__(*args, **kwargs)
         # First global layer index owned by this rank (used by PD transfer to
         # label the contiguous owned-buffer range).
@@ -269,6 +271,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             return 0
         return super().layer_buffer_rows(layer_index)
 
+    def _layer_slot(self, layer_id):
+        return (layer_id - self.start_layer) % self.buffer_size
+
     def _create_buffers(self):
         self._log_layer_shard_plan()
         super()._create_buffers()
@@ -278,16 +283,27 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 if self.custom_mem_pool
                 else nullcontext()
             ):
-                self.remote_kv_buffer = torch.empty(
-                    (self.size + self.page_size, 1, self.kv_cache_dim),
-                    dtype=self.store_dtype,
-                    device=self.device,
-                )
-                self.remote_kv_layer_id: Optional[int] = None
+                self.buffer_size = 1
+                if self.mla_kv_prefetch_overlap:
+                    self.buffer_size = 2
+                self.remote_kv_buffers = [
+                    torch.empty(
+                        (self.size + self.page_size, 1, self.kv_cache_dim),
+                        dtype=self.store_dtype,
+                        device=self.device,
+                    )
+                    for _ in range(self.buffer_size)
+                ]
+                self.remote_kv_layer_ids = [None] * self.buffer_size
                 self.device_module = torch.get_device_module(self.device)
                 self.kv_broadcast_stream = self.device_module.Stream()
-                self.pending_remote_kv_layer_id: Optional[int] = None
-                self.pending_remote_kv_broadcast = False
+                self.pending_remote_kv_layer_ids = [None] * self.buffer_size
+                self.pending_remote_kv_broadcasts = [False] * self.buffer_size
+                self.kv_slot_ready = [
+                    self.device_module.Event() for _ in range(self.buffer_size)
+                ]
+                self.kv_watermark = self.device_module.Event()
+                self.last_attn_layer_id = None
         self._init_layer_broadcast_comm()
 
     def _create_index_key_cache(self) -> IndexKeyCache:
@@ -295,7 +311,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
     def _clear_buffers(self):
         del self.kv_buffer
-        del self.remote_kv_buffer
+        del self.remote_kv_buffers
         self.index_key_cache.clear()
 
     # ---- MLA latent KV: owned-only writes, owner-broadcast reads ----------
@@ -306,6 +322,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             kv_size_bytes += get_tensor_size_bytes(kv_cache)
         for index_k_cache in self.index_k_with_scale_buffer:
             kv_size_bytes += get_tensor_size_bytes(index_k_cache)
+        # Remote scratch is persistent device memory too: the per-slot KV
+        # buffers plus the indexer scratch.
+        for remote_kv_buffer in self.remote_kv_buffers:
+            kv_size_bytes += get_tensor_size_bytes(remote_kv_buffer)
+        kv_size_bytes += get_tensor_size_bytes(self.index_key_cache.remote_buffer)
         return kv_size_bytes
 
     def get_contiguous_buf_infos(self):
@@ -353,11 +374,13 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer_id = layer.layer_id
         assert not self.dsa_kv_cache_store_fp8
         # A write invalidates any cached remote copy for this layer.
-        if self.pending_remote_kv_layer_id == layer_id:
-            self._finalize_pending_kv_broadcast(set_remote_layer_id=False)
-        if self.remote_kv_layer_id == layer_id:
-            self.remote_kv_layer_id = None
+        slot = self._layer_slot(layer_id)
+        if self.pending_remote_kv_layer_ids[slot] == layer_id:
+            self._finalize_pending_kv_broadcast(slot=slot, set_remote_layer_id=False)
+        if self.remote_kv_layer_ids[slot] == layer_id:
+            self.remote_kv_layer_ids[slot] = None
         if not self._is_layer_owned(layer_id):
+            self.kv_watermark.record(self.device_module.current_stream())
             return
         if cache_k.dtype != self.dtype:
             cache_k = cache_k.to(self.dtype)
@@ -367,6 +390,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             )
         else:
             self.kv_buffer[layer_id - self.start_layer][loc] = cache_k
+        self.kv_watermark.record(self.device_module.current_stream())
 
     def set_mla_kv_buffer(
         self,
@@ -381,14 +405,16 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
-        if self.pending_remote_kv_layer_id == layer_id:
-            self._finalize_pending_kv_broadcast(set_remote_layer_id=True)
-        remote_kv_updatable = self.remote_kv_layer_id == layer_id
+        slot = self._layer_slot(layer_id)
+        if self.pending_remote_kv_layer_ids[slot] == layer_id:
+            self._finalize_pending_kv_broadcast(slot=slot, set_remote_layer_id=True)
+        remote_kv_updatable = self.remote_kv_layer_ids[slot] == layer_id
         if remote_kv_updatable:
             self._write_mla_kv_buffer(
-                self.remote_kv_buffer, loc, cache_k_nope, cache_k_rope
+                self.remote_kv_buffers[slot], loc, cache_k_nope, cache_k_rope
             )
         if not self._is_layer_owned(layer_id):
+            self.kv_watermark.record(self.device_module.current_stream())
             return
         self._write_mla_kv_buffer(
             self.kv_buffer[layer_id - self.start_layer],
@@ -396,19 +422,20 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             cache_k_nope,
             cache_k_rope,
         )
-        if not remote_kv_updatable and self.remote_kv_layer_id == layer_id:
-            self.remote_kv_layer_id = None
+        self.kv_watermark.record(self.device_module.current_stream())
+        if not remote_kv_updatable and self.remote_kv_layer_ids[slot] == layer_id:
+            self.remote_kv_layer_ids[slot] = None
 
     def _finalize_pending_kv_broadcast(
-        self, *, set_remote_layer_id: bool = True
+        self, *, slot: int, set_remote_layer_id: bool = True
     ) -> None:
-        if not self.pending_remote_kv_broadcast:
+        if not self.pending_remote_kv_broadcasts[slot]:
             return
-        self.device_module.current_stream().wait_stream(self.kv_broadcast_stream)
-        self.pending_remote_kv_broadcast = False
-        if set_remote_layer_id and self.pending_remote_kv_layer_id is not None:
-            self.remote_kv_layer_id = self.pending_remote_kv_layer_id
-        self.pending_remote_kv_layer_id = None
+        self.device_module.current_stream().wait_event(self.kv_slot_ready[slot])
+        self.pending_remote_kv_broadcasts[slot] = False
+        if set_remote_layer_id and self.pending_remote_kv_layer_ids[slot] is not None:
+            self.remote_kv_layer_ids[slot] = self.pending_remote_kv_layer_ids[slot]
+        self.pending_remote_kv_layer_ids[slot] = None
 
     def prefetch_kv_buffer(
         self,
@@ -422,12 +449,29 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         ready by the time a non-owner rank reads it (see the prefetch wiring in
         ``DeepseekV2DecoderLayer``).
         """
-        if self.remote_kv_layer_id == layer_id:
+        slot = self._layer_slot(layer_id)
+        last_slot = (
+            self._layer_slot(self.last_attn_layer_id)
+            if self.last_attn_layer_id is not None
+            else None
+        )
+        if self.remote_kv_layer_ids[slot] == layer_id:
             return
-        if self.pending_remote_kv_broadcast:
-            if self.pending_remote_kv_layer_id == layer_id:
+        if self.pending_remote_kv_broadcasts[slot]:
+            if self.pending_remote_kv_layer_ids[slot] == layer_id:
                 return
-            self._finalize_pending_kv_broadcast(set_remote_layer_id=False)
+            # The slot is about to be reused for a different layer. Wait for
+            # the old broadcast, but do not mark the old layer ready: its data
+            # is about to be overwritten.
+            self._finalize_pending_kv_broadcast(slot=slot, set_remote_layer_id=False)
+            self.remote_kv_layer_ids[slot] = None
+
+        # The slot is being reused for `layer_id`. Drop any previous ready
+        # layer before the new broadcast starts, otherwise a later
+        # set_mla_kv_buffer/get for the old layer would mistake the buffer for
+        # valid data while the new broadcast is overwriting it.
+        if self.remote_kv_layer_ids[slot] != layer_id:
+            self.remote_kv_layer_ids[slot] = None
 
         local_idx = self._local_layer_idx(layer_id)
         src_tensor = (
@@ -435,45 +479,61 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         )
         if self.layer_broadcast_comm is None:
             self._broadcast_tensor_from_owner(
-                self.remote_kv_buffer,
+                self.remote_kv_buffers[slot],
                 layer_id,
                 src_tensor=src_tensor,
                 use_layer_broadcast_comm=True,
             )
-            self.remote_kv_layer_id = layer_id
+            self.remote_kv_layer_ids[slot] = layer_id
             return
 
-        self.kv_broadcast_stream.wait_stream(self.device_module.current_stream())
+        if self.mla_kv_prefetch_overlap:
+            if slot == last_slot:
+                self.kv_broadcast_stream.wait_stream(
+                    self.device_module.current_stream()
+                )
+            else:
+                self.kv_broadcast_stream.wait_event(self.kv_watermark)
+        else:
+            self.kv_broadcast_stream.wait_stream(self.device_module.current_stream())
         with self.device_module.stream(self.kv_broadcast_stream):
             if layer_transfer_counter is not None and layer_transfer_idx is not None:
                 layer_transfer_counter.wait_until(layer_transfer_idx)
             self._broadcast_tensor_from_owner(
-                self.remote_kv_buffer,
+                self.remote_kv_buffers[slot],
                 layer_id,
                 src_tensor=src_tensor,
                 use_layer_broadcast_comm=True,
             )
-        self.pending_remote_kv_layer_id = layer_id
-        self.pending_remote_kv_broadcast = True
+        self.pending_remote_kv_layer_ids[slot] = layer_id
+        self.pending_remote_kv_broadcasts[slot] = True
+        self.kv_slot_ready[slot].record(self.kv_broadcast_stream)
 
     def _get_broadcastable_kv_buffer(self, layer_id: int) -> torch.Tensor:
-        if self.pending_remote_kv_broadcast:
+        slot = self._layer_slot(layer_id)
+        if self.pending_remote_kv_broadcasts[slot]:
+            pending_layer = self.pending_remote_kv_layer_ids[slot]
             self._finalize_pending_kv_broadcast(
-                set_remote_layer_id=self.pending_remote_kv_layer_id == layer_id
+                slot=slot, set_remote_layer_id=pending_layer == layer_id
             )
-        if self.remote_kv_layer_id != layer_id:
+            if pending_layer != layer_id:
+                # The slot now holds an unfinished/overwritten layer; the
+                # synchronous broadcast below will make it valid for layer_id.
+                self.remote_kv_layer_ids[slot] = None
+        if self.remote_kv_layer_ids[slot] != layer_id:
             local_idx = self._local_layer_idx(layer_id)
             src_tensor = (
                 self.kv_buffer[local_idx] if self._is_layer_owned(layer_id) else None
             )
             self._broadcast_tensor_from_owner(
-                self.remote_kv_buffer,
+                self.remote_kv_buffers[slot],
                 layer_id,
                 src_tensor=src_tensor,
                 use_layer_broadcast_comm=True,
             )
-            self.remote_kv_layer_id = layer_id
-        return self.remote_kv_buffer
+            self.remote_kv_layer_ids[slot] = layer_id
+        self.last_attn_layer_id = layer_id
+        return self.remote_kv_buffers[slot]
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         size_limit = self.size + self.page_size
